@@ -314,7 +314,11 @@ def hf_processor(name_or_path, **kwargs):
 
                 model_class = MODEL_MAPPING[CONFIG_MAPPING[config.model_type]]
             case _:
-                raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
+                # A custom/remote-code processor (e.g. KimiK32FlashProcessor, loaded through
+                # preprocessor_config.json auto_map) owns its own prompt/vision handling.
+                # Only the Qwen-family rope binding below is model-specific, so keep the
+                # processor and skip that binding instead of discarding multimodal support.
+                model_class = None
 
         if model_class is not None:
             processor.get_rope_index = types.MethodType(model_class.get_rope_index, processor)

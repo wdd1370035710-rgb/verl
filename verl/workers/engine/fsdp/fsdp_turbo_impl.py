@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from functools import wraps
 
 import torch
@@ -130,6 +131,67 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if self._is_cp_enabled():
             self._process_cp_config()
 
+    def _adopt_turbo_config(self, turbo_model_cls):
+        """Rebuild ``hf_config`` through the FSDP-Turbo model's own config class.
+
+        A checkpoint's ``auto_map`` may point at a configuration module that does
+        not match the model the engine is about to build: the released Kimi K3.2
+        Flash weights ship a reduced config class that drops fields such as
+        ``tie_word_embeddings``, which then fail in verl and FSDP-Turbo. Once the
+        model class is resolved from the FSDP-Turbo registry, the engine adopts
+        that class's own ``config_class`` for the same ``config.json`` so every
+        downstream consumer sees the attributes the model declares.
+        """
+        config_class = getattr(turbo_model_cls, "config_class", None)
+        if config_class is None:
+            return
+        current = self.model_config.hf_config
+        if type(current) is config_class:
+            return
+
+        config_path = self.model_config.local_hf_config_path
+        if not str(config_path).endswith(".json"):
+            config_path = str(config_path) + "/config.json"
+        with open(config_path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+        rebuilt = config_class(**raw)
+        rebuilt._attn_implementation = getattr(current, "_attn_implementation", "eager")
+        self.model_config.hf_config = rebuilt
+
+    def _install_nan_probe(self, module):
+        """Report the first submodule that emits a non-finite tensor (debugging aid).
+
+        Enabled by ``VERL_NAN_PROBE=1``; inert otherwise. Each hit is printed once
+        so the deepest offender, not its ancestors, is what the log shows.
+        """
+        import os
+        import torch.nn as nn
+
+        if os.environ.get("VERL_NAN_PROBE") != "1":
+            return
+        reported = set()
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+
+        def make_hook(name):
+            def hook(_mod, _inp, out):
+                tensors = out if isinstance(out, torch.Tensor) else getattr(out, "logits", None)
+                if not isinstance(tensors, torch.Tensor) or name in reported:
+                    return
+                if torch.isfinite(tensors).all():
+                    return
+                reported.add(name)
+                print(f"[nan-probe][rank {rank}] non-finite output from {name} "
+                      f"shape={tuple(tensors.shape)} dtype={tensors.dtype} "
+                      f"nan={torch.isnan(tensors).sum().item()} "
+                      f"inf={torch.isinf(tensors).sum().item()}", flush=True)
+
+            return hook
+
+        for name, sub in module.named_modules():
+            if len(list(sub.children())) == 0:
+                sub.register_forward_hook(make_hook(name or "<root>"))
+        print(f"[nan-probe][rank {rank}] installed on leaf modules", flush=True)
+
     def _init_language_model(self, model_cls, torch_dtype):
         if not self._freeze_vocab:
             return super()._init_language_model(model_cls, torch_dtype)
@@ -153,12 +215,16 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         set_fused_overrides(self.model_config.hf_config, self.fsdp_turbo_config)
         if model_cls is None:
             model_cls = get_model_by_name(self.fsdp_turbo_config.model.model_name_or_path)
+        if model_cls is not None:
+            self._adopt_turbo_config(model_cls)
 
         # FSDP-Turbo performs the CP split after fusion.
         cp_size = self.ulysses_sequence_parallel_size
         self.ulysses_sequence_parallel_size = 1
         try:
-            return super()._build_module(model_cls=model_cls)
+            built = super()._build_module(model_cls=model_cls)
+            self._install_nan_probe(built)
+            return built
         finally:
             self.ulysses_sequence_parallel_size = cp_size
 

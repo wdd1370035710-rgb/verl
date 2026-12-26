@@ -33,6 +33,7 @@ from transformers import PreTrainedTokenizer, ProcessorMixin
 from verl.utils import hf_tokenizer
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.dataset.vision_utils import get_rope_index, process_image, process_video
+from verl.utils.dataset.vision_utils import set_image_merge_kernel
 from verl.utils.misc.fs import copy_local_path_from_hdfs
 from verl.utils.misc.py_functional import convert_nested_value_to_list_recursive
 from verl.utils.tokenizer.chat_template import apply_chat_template, extract_system_prompt_and_generation
@@ -102,9 +103,20 @@ class MultiTurnSFTDataset(Dataset):
         self.messages_key = config.get("messages_key", "messages")
         self.image_key = config.get("image_key", "images")
         self.video_key = config.get("video_key", "videos")
-        self.image_patch_size = config.get(
-            "image_patch_size", processor.image_processor.patch_size if processor else None
-        )
+        # ``dict.get`` evaluates its default eagerly, so only consult the processor when the
+        # config leaves the patch size unset. Custom processors (e.g. KimiK32FlashProcessor)
+        # keep it under ``image_processor.media_proc_cfg["patch_size"]`` instead of a flat
+        # ``patch_size`` attribute, so look at both spellings.
+        self.image_patch_size = config.get("image_patch_size", None)
+        if self.image_patch_size is None and processor is not None:
+            image_processor = getattr(processor, "image_processor", None)
+            self.image_patch_size = getattr(image_processor, "patch_size", None)
+            if self.image_patch_size is None:
+                media_cfg = getattr(image_processor, "media_proc_cfg", None) or {}
+                self.image_patch_size = media_cfg.get("patch_size")
+        # Vision towers that pool patches in merge_kernel_size blocks reject grids
+        # that are not a multiple of it; publish it so process_image can align.
+        set_image_merge_kernel(self._resolve_merge_kernel_size(processor))
         self.tools_key = config.get("tools_key", "tools")
         self.enable_thinking_key = config.get("enable_thinking_key", "enable_thinking")
         self.enable_thinking_default = config.get("enable_thinking_default", None)
@@ -239,6 +251,18 @@ class MultiTurnSFTDataset(Dataset):
             loss_mask = torch.zeros_like(attention_mask)
 
         return input_ids, loss_mask, attention_mask, inputs
+
+    @staticmethod
+    def _resolve_merge_kernel_size(processor):
+        """Return the processors merge grid, if it pools patches in blocks."""
+        image_processor = getattr(processor, "image_processor", None)
+        if image_processor is None:
+            return None
+        merge = getattr(image_processor, "merge_kernel_size", None)
+        if merge is None:
+            media_cfg = getattr(image_processor, "media_proc_cfg", None) or {}
+            merge = media_cfg.get("merge_kernel_size")
+        return merge
 
     def _build_messages(self, example: dict):
         """Replace <image> and <video> placeholder in messages with corresponding image and video

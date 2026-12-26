@@ -29,17 +29,33 @@ from verl.workers.engine.fsdp.utils.ulysses import (
 )
 
 
+def _resolve_sp_head_counts(config):
+    """Return ``(num_attention_heads, num_key_value_heads)`` or ``None`` if not applicable.
+
+    Models with a shared-KV / linear-attention layout (e.g. Kimi K3.2 Flash, whose
+    blocks are SharedKV MoBA and KDA) do not expose ``num_key_value_heads`` at all.
+    Ulysses SP does not shard that layout, so the head-count contract is checked by
+    the model's own backend and this pre-flight validation is a no-op.
+    """
+    candidates = [config]
+    text_config = getattr(config, "text_config", None)
+    if text_config is not None:
+        candidates.append(text_config)
+    for candidate in candidates:
+        num_attention_heads = getattr(candidate, "num_attention_heads", None)
+        num_key_value_heads = getattr(candidate, "num_key_value_heads", None)
+        if num_attention_heads is not None and num_key_value_heads is not None:
+            return num_attention_heads, num_key_value_heads
+    return None
+
+
 def validate_ulysses_heads(config, ulysses_sp_size: int) -> None:
     """Validate that attention and KV head counts are compatible with ``ulysses_sp_size``."""
-    try:
-        num_attention_heads, num_key_value_heads = config.num_attention_heads, config.num_key_value_heads
-    except AttributeError:
-        # Some multimodal configs nest text_config differently; fall back to get_text_config().
-        text_config = getattr(config, "text_config", None) or config.get_text_config()
-        num_attention_heads, num_key_value_heads = (
-            text_config.num_attention_heads,
-            text_config.num_key_value_heads,
-        )
+    resolved = _resolve_sp_head_counts(config)
+    if resolved is None:
+        # Architecture without a per-KV-head contract; nothing for Ulysses to check.
+        return
+    num_attention_heads, num_key_value_heads = resolved
 
     assert num_attention_heads % ulysses_sp_size == 0, (
         f"num_attention_heads {num_attention_heads} must be divisible by ulysses_sp_size {ulysses_sp_size}"

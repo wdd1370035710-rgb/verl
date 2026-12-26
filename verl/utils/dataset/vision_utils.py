@@ -19,11 +19,48 @@ import torch
 from PIL import Image
 
 
+_MERGE_KERNEL: tuple[int, int] | None = None
+
+
+def set_image_merge_kernel(merge_kernel_size) -> None:
+    """Declare the server-side merge grid so images can be aligned to it.
+
+    Vision towers that pool patches in ``merge_kernel_size`` blocks reject grids
+    that are not a multiple of it. ``fetch_image`` only aligns to ``patch_size``,
+    so a 1024x448 image becomes a 73x32 grid and fails a 3x3 merge. Recording the
+    kernel here lets :func:`process_image` round the resolution down to a legal
+    grid before the processor ever sees it.
+    """
+    global _MERGE_KERNEL
+    if merge_kernel_size is None:
+        _MERGE_KERNEL = None
+        return
+    if isinstance(merge_kernel_size, int | float):
+        merge_kernel_size = (merge_kernel_size, merge_kernel_size)
+    mh, mw = (list(merge_kernel_size) + [1, 1])[:2]
+    _MERGE_KERNEL = (int(mh), int(mw))
+
+
+def _align_to_merge_unit(image: Image.Image, image_patch_size: int) -> Image.Image:
+    """Round width/height down to a multiple of ``patch_size * merge_kernel``."""
+    if _MERGE_KERNEL is None:
+        return image
+    mh, mw = _MERGE_KERNEL
+    unit_h, unit_w = image_patch_size * mh, image_patch_size * mw
+    width, height = image.size
+    new_w, new_h = (width // unit_w) * unit_w, (height // unit_h) * unit_h
+    if new_w == width and new_h == height:
+        return image
+    if new_w <= 0 or new_h <= 0:
+        return image
+    return image.resize((new_w, new_h), Image.BICUBIC)
+
+
 def process_image(image: dict | Image.Image, image_patch_size: int = 14) -> Image.Image:
     from qwen_vl_utils import fetch_image
 
     if isinstance(image, Image.Image):
-        return image.convert("RGB")
+        return _align_to_merge_unit(image.convert("RGB"), image_patch_size)
 
     if "bytes" in image:
         assert "image" not in image, "Cannot have both `bytes` and `image`"
@@ -33,7 +70,7 @@ def process_image(image: dict | Image.Image, image_patch_size: int = 14) -> Imag
         ans = fetch_image(image, image_patch_size=image_patch_size)
     except Exception:
         ans = fetch_image(image)
-    return ans
+    return _align_to_merge_unit(ans.convert("RGB"), image_patch_size)
 
 
 VIDEO_FORMAT_HELP = """Currently, we only support the video formats introduced in qwen2-vl.
